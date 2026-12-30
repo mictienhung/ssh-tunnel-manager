@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Build output (build-portable.sh, build-deb.sh)
+build/
+dist/
+*.spec
+
+# Local backups and temporary files
+*.bak
+*.tmp
+
+# Local app data, if ever copied here
+connections.json
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
