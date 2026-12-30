@@ -4,6 +4,7 @@ import os, sys, json, socket, tempfile, threading, subprocess, shutil
 from copy import deepcopy
 from pathlib import Path
 from dataclasses import dataclass, field
+from cryptography.fernet import Fernet, InvalidToken
 from PySide6.QtCore import Qt, QProcess, QProcessEnvironment, QSignalBlocker, QTimer
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QFormLayout, QLineEdit, QPushButton, QLabel, QListWidget, QListWidgetItem, QDialog,
@@ -12,19 +13,46 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 
 APP_DIR = Path.home() / '.config' / 'ssh-tunnel-manager'
 CONFIG = APP_DIR / 'connections.json'
+KEY_FILE = APP_DIR / 'secret.key'
 TUNNEL_ENABLED_COLUMN = 0
 TUNNEL_DESCRIPTION_COLUMN = 4
 
+def load_cipher():
+    """Load the random key that encrypts saved passwords, creating it on first launch."""
+    try:
+        # O_EXCL keeps an existing key: replacing it would make saved passwords unreadable.
+        fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return Fernet(KEY_FILE.read_bytes().strip())
+    key = Fernet.generate_key()
+    with os.fdopen(fd, 'wb') as key_file:
+        key_file.write(key)
+    return Fernet(key)
+
 class PasswordDialog(QDialog):
-    def __init__(self, username, host, parent=None):
+    def __init__(self, username, host, parent=None, *, remember=False, save_error='', notice=''):
         super().__init__(parent)
         self.setWindowTitle('SSH Authentication')
         self.setModal(True)
         layout = QVBoxLayout(self)
+        if notice:
+            notice_label = QLabel(notice)
+            notice_label.setTextFormat(Qt.PlainText)
+            notice_label.setWordWrap(True)
+            layout.addWidget(notice_label)
         layout.addWidget(QLabel(f'Enter SSH password for {username}@{host}'))
         self.password = QLineEdit(); self.password.setEchoMode(QLineEdit.Password)
-        self.password.setPlaceholderText('Password (not saved)')
+        self.password.setPlaceholderText('Password')
         layout.addWidget(self.password)
+        self.remember = QCheckBox('Save password (encrypted)')
+        self.remember.setChecked(remember and not save_error)
+        self.remember.setEnabled(not save_error)
+        layout.addWidget(self.remember)
+        if save_error:
+            error_label = QLabel(f'Passwords cannot be saved: {save_error}')
+            error_label.setTextFormat(Qt.PlainText)
+            error_label.setWordWrap(True)
+            layout.addWidget(error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept); buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -80,6 +108,7 @@ class SSHSession:
     process: QProcess | None
     tempdir: str
     broker: AskpassBroker
+    saved_password: str = ''  # Encrypted form, empty when the password was not saved.
     status: str = 'Connecting…'
     logs: list[str] = field(default_factory=list)
 
@@ -89,8 +118,16 @@ class MainWindow(QMainWindow):
         super().__init__(); self.setWindowTitle('SSH Tunnel Manager'); self.resize(980, 680)
         # Profile objects retain their identity when edited or moved in the list.
         self.sessions: dict[int, SSHSession] = {}
+        # Encrypted passwords the server refused; ask again instead of reusing them.
+        self.rejected_passwords: set[str] = set()
         self.current = None
         APP_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.cipher = None
+        self.cipher_error = ''
+        try:
+            self.cipher = load_cipher()
+        except (OSError, ValueError) as error:
+            self.cipher_error = f'cannot use {KEY_FILE} ({error})'
         self.connections = self.load_config()
         root = QWidget(); self.setCentralWidget(root); outer = QVBoxLayout(root)
         splitter = QSplitter(); outer.addWidget(splitter)
@@ -123,7 +160,8 @@ class MainWindow(QMainWindow):
         self.tunnel_notice = QLabel('Forwarding changes apply on the next connection.')
         rl.addWidget(self.tunnel_notice)
         self.connect_btn=QPushButton('Connect'); self.disconnect_btn=QPushButton('Disconnect'); self.disconnect_btn.setEnabled(False)
-        cb=QHBoxLayout(); cb.addWidget(self.connect_btn); cb.addWidget(self.disconnect_btn); rl.addLayout(cb)
+        self.forget_btn = QPushButton('Forget saved password')
+        cb=QHBoxLayout(); cb.addWidget(self.connect_btn); cb.addWidget(self.disconnect_btn); cb.addWidget(self.forget_btn); rl.addLayout(cb)
         self.status=QLabel('Disconnected'); rl.addWidget(self.status)
         self.logs=QPlainTextEdit(); self.logs.setReadOnly(True); self.logs.setPlaceholderText('SSH output and errors'); rl.addWidget(self.logs)
         splitter.addWidget(right); splitter.setSizes([260,700])
@@ -134,6 +172,7 @@ class MainWindow(QMainWindow):
         self.enable_all_btn.clicked.connect(lambda: self.set_tunnels_enabled(True))
         self.disable_all_btn.clicked.connect(lambda: self.set_tunnels_enabled(False))
         self.connect_btn.clicked.connect(self.connect_ssh); self.disconnect_btn.clicked.connect(self.disconnect_ssh)
+        self.forget_btn.clicked.connect(self.forget_password)
         self.refresh_list()
     def load_config(self):
         try:
@@ -188,6 +227,7 @@ class MainWindow(QMainWindow):
         self.status.setText(session.status if session else 'Disconnected')
         self.connect_btn.setEnabled(self.current is not None and not active)
         self.disconnect_btn.setEnabled(active and session.status != 'Disconnecting…')
+        self.forget_btn.setEnabled(self.current is not None and bool(self.current.get('password')))
         self.clone_btn.setEnabled(self.current is not None)
         self.del_btn.setEnabled(self.current is not None and not active)
         self.tunnel_notice.setVisible(active)
@@ -240,7 +280,7 @@ class MainWindow(QMainWindow):
         fields={}
         for key,label,default in [('name','Name',''),('host','Host / IP',''),('port','SSH port','22'),('username','Username','')]:
             w=QLineEdit(str((data or {}).get(key,default))); fields[key]=w; form.addRow(label,w)
-        note=QLabel('Authentication: password prompt at each connection. Password is never saved.'); note.setWordWrap(True); form.addRow(note)
+        note=QLabel('Authentication: the password is requested when you connect. You can choose to save it encrypted on this computer.'); note.setWordWrap(True); form.addRow(note)
         bb=QDialogButtonBox(QDialogButtonBox.Save|QDialogButtonBox.Cancel); bb.accepted.connect(d.accept); bb.rejected.connect(d.reject); form.addRow(bb)
         if d.exec()!=QDialog.Accepted: return None
         result={k:w.text().strip() for k,w in fields.items()}
@@ -274,7 +314,11 @@ class MainWindow(QMainWindow):
         i=self.selected_index()
         if i<0: return
         d=self.connection_dialog(self.connections[i])
-        if d: self.connections[i].update(d); self.save_config(); self.refresh_list(i)
+        if d:
+            # Never send a saved password to a different server or account.
+            if any(self.connections[i].get(k) != d[k] for k in ('host', 'port', 'username')):
+                self.connections[i].pop('password', None)
+            self.connections[i].update(d); self.save_config(); self.refresh_list(i)
     def delete_connection(self):
         i=self.selected_index()
         if i<0: return
@@ -328,10 +372,69 @@ class MainWindow(QMainWindow):
             return
         if not shutil.which('ssh'):
             QMessageBox.critical(self,'OpenSSH missing','Install it with: sudo apt install openssh-client'); return
-        dlg=PasswordDialog(c['username'],c['host'],self)
+        saved = str(c.get('password') or '')
+        notice = ''
+        if saved in self.rejected_passwords:
+            notice = 'The server refused the saved password.'
+        elif saved:
+            password = self.decrypt_password(saved)
+            if password:
+                self.start_ssh(c, enabled_tunnels, password, saved_password=saved)
+                return
+            notice = 'The saved password could not be decrypted.'
+        self.prompt_password(c, enabled_tunnels, notice=notice)
+
+    def decrypt_password(self, saved):
+        """Return the saved password, or an empty string if this key cannot decrypt it."""
+        if self.cipher is None:
+            return ''
+        try:
+            return self.cipher.decrypt(saved.encode('utf-8')).decode('utf-8')
+        except (InvalidToken, ValueError):
+            return ''
+
+    def prompt_password(self, c, enabled_tunnels, *, notice=''):
+        dlg = PasswordDialog(c['username'], c['host'], self, remember=bool(c.get('password')),
+                             save_error=self.cipher_error, notice=notice)
         if dlg.exec()!=QDialog.Accepted:return
         password=dlg.value()
         if not password: QMessageBox.warning(self,'Missing password','Password cannot be empty.'); return
+        remember = dlg.remember.isChecked()
+        # Drop the dialog's reference as soon as possible; Python strings cannot be reliably zeroized.
+        dlg.password.clear()
+        saved = ''
+        if self.cipher is not None:  # Without the key, leave any saved password untouched.
+            if remember:
+                saved = self.cipher.encrypt(password.encode('utf-8')).decode('ascii')
+            self.store_password(c, saved)
+        self.start_ssh(c, enabled_tunnels, password, saved_password=saved)
+
+    def store_password(self, c, saved):
+        """Set a profile's encrypted password, or remove it when saved is empty."""
+        previous = c.get('password')
+        if not saved and previous is None:
+            return
+        if saved:
+            c['password'] = saved
+        else:
+            del c['password']
+        try:
+            self.save_config()
+        except OSError as error:
+            if previous is None:
+                c.pop('password', None)
+            else:
+                c['password'] = previous
+            QMessageBox.warning(self, 'Could not update the saved password', str(error))
+
+    def forget_password(self):
+        if self.current is None:
+            return
+        self.store_password(self.current, '')
+        self.update_session_controls(self.sessions.get(id(self.current)))
+
+    def start_ssh(self, c, enabled_tunnels, password, *, saved_password):
+        key = id(c)
         tempdir = None
         try:
             tempdir = tempfile.mkdtemp(prefix='ssh-tunnel-')
@@ -344,13 +447,12 @@ class MainWindow(QMainWindow):
                 shutil.rmtree(tempdir, ignore_errors=True)
             QMessageBox.critical(self, 'SSH setup failed', str(error))
             return
-        # Drop the dialog's reference as soon as possible; Python strings cannot be reliably zeroized.
-        password=''; dlg.password.clear()
+        password=''
         args=['ssh','-N','-p',str(c['port']),'-o','StrictHostKeyChecking=yes','-o','BatchMode=no','-o','NumberOfPasswordPrompts=1','-o','ExitOnForwardFailure=yes','-o','ServerAliveInterval=30','-o','ServerAliveCountMax=3','-o','ConnectTimeout=15']
         for t in enabled_tunnels: args += ['-L',f"127.0.0.1:{t['local']}:{t['remote_host']}:{t['remote']}"]
         args += [f"{c['username']}@{c['host']}"]
         process = QProcess(self)
-        session = SSHSession(process, tempdir, broker)
+        session = SSHSession(process, tempdir, broker, saved_password)
         self.sessions[key] = session
         env = QProcessEnvironment.systemEnvironment()
         if getattr(sys, 'frozen', False):
@@ -400,6 +502,9 @@ class MainWindow(QMainWindow):
     def on_finished(self, key, session, code):
         self.append_session_log(key, session, session.process.readAllStandardError())
         self.append_session_log(key, session, session.process.readAllStandardOutput())
+        # "Permission denied (methods)" is a refused login; a refused local port has no parenthesis.
+        if session.saved_password and code == 255 and 'Permission denied (' in '\n'.join(session.logs):
+            self.rejected_passwords.add(session.saved_password)
         self.append_session_log(key, session, f'SSH exited (code {code}).')
         self.cleanup_session(key, session)
 
